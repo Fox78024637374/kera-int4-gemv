@@ -1,4 +1,4 @@
-# int4-gemv — fused 4-bit GEMV for LLM decoding
+﻿# int4-gemv — fused 4-bit GEMV for LLM decoding
 
 Single-token matrix-vector product with 4-bit weights, dequantized on the fly
 inside the kernel. Built for the case where a model does not fit into VRAM and
@@ -44,6 +44,14 @@ bound, moving less data beats moving it efficiently.
 Inside a real 4B model (2.7 GB of int4 weights, same laptop) this comes out at
 **20–25 tokens/s** end to end, which is what makes a 6 GB laptop usable for a
 local assistant.
+
+## Install
+
+```bash
+pip install -r requirements.txt
+```
+
+CUDA is required. Tested on Linux and Windows (WSL not needed).
 
 ## Usage
 
@@ -98,3 +106,4 @@ off a cliff. See `results.md`.
 ## License
 
 MIT. See `LICENSE`.
+
