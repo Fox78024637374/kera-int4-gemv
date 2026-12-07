@@ -1,59 +1,60 @@
-﻿# int4-gemv — fused 4-bit GEMV for LLM decoding
+# int4-gemv - 4-битный GEMV для генерации токенов
 
-Single-token matrix-vector product with 4-bit weights, dequantized on the fly
-inside the kernel. Built for the case where a model does not fit into VRAM and
-you would rather stream fewer bytes than buy a bigger GPU.
+Умножение матрицы на вектор для одного токена, где веса лежат в 4 битах и
+распаковываются прямо внутри ядра. Сделано под случай, когда модель не влезает
+в видеопамять и выгоднее читать меньше байт, чем покупать новую карту.
 
-The kernel fuses three things that are usually separate:
+Ядро совмещает три шага, которые обычно делают по отдельности:
 
-1. reading packed 4-bit weights,
-2. dequantizing them (value + group scale),
-3. multiplying by the input vector.
+1. читает упакованные 4-битные веса,
+2. распаковывает их (значение + масштаб группы),
+3. умножает на вектор входа.
 
-No intermediate FP32 weight matrix is ever materialized, so the only traffic is
-the packed weights plus a tiny scale table.
+Промежуточная матрица весов в fp32 нигде не создаётся, поэтому трафик - это
+только упакованные веса плюс маленькая таблица масштабов.
 
-## Why this exists
+## Зачем это нужно
 
-Autoregressive decoding at batch 1 is memory-bandwidth bound: every token reads
-the entire weight matrix once. The number of bytes per token is the budget.
+Генерация по одному токену упирается в память: на каждый токен матрица весов
+читается целиком. Значит бюджет - это количество байт на токен.
 
-| Weight format | Bytes per 9216×2560 matrix |
+| Формат весов | Байт на матрицу 9216×2560 |
 |---|---|
-fp16 | 47.2 MB |
-int4 + group scales | 13.3 MB |
+fp16 | 47,2 МБ |
+int4 + масштабы по группам | 13,3 МБ |
 
-3.5× fewer bytes, same math. That is the whole trick.
+В 3,5 раза меньше байт при той же математике. В этом вся суть.
 
-## Results
+## Результаты
 
-RTX 3060 Laptop, 6 GB, CUDA 12.4, PyTorch 2.6, Triton 3.9.
-Matrix 9216×2560, group size 64, single token.
+RTX 3060 Laptop, 6 ГБ, CUDA 12.4, PyTorch 2.6, Triton 3.9.
+Матрица 9216×2560, один токен.
 
-| Path | Latency | Effective read bandwidth |
+| Путь | Время | Эффективная скорость чтения |
 |---|---|---|
-fused int4 GEMV | **128.8 µs** | 103 GB/s |
-fp16 weights (`torch` matmul) | 292.6 µs | 161 GB/s |
-Speedup | **2.27×** | |
+int4 ядро | **128,8 мкс** | 103 ГБ/с |
+fp16 через `torch` | 292,6 мкс | 161 ГБ/с |
+Ускорение | **2,27×** | |
 
-Note the second column: the int4 kernel is *slower per byte* than cuBLAS is on
-fp16 — it reaches about a third of the card's peak. It still wins by 2.3× in
-wall-clock time because it reads 3.75× fewer bytes. When you are bandwidth
-bound, moving less data beats moving it efficiently.
+Обратите внимание на третий столбец: наше ядро **медленнее на байт**, чем
+cuBLAS на fp16 - оно достигает лишь трети пиковой пропускной способности
+карты. И всё равно выигрывает 2,3 раза по времени, потому что читает в 3,75
+раза меньше байт. Когда упор в память, меньше данных лучше, чем эффективные
+данные.
 
-Inside a real 4B model (2.7 GB of int4 weights, same laptop) this comes out at
-**20–25 tokens/s** end to end, which is what makes a 6 GB laptop usable for a
-local assistant.
+В настоящей 4B модели (2,7 ГБ весов в 4 битах, тот же ноутбук) это даёт
+**20-25 токенов/с** целиком - именно благодаря этому 6-гигабайтный ноутбук
+годится для локального ассистента.
 
-## Install
+## Установка
 
 ```bash
 pip install -r requirements.txt
 ```
 
-CUDA is required. Tested on Linux and Windows (WSL not needed).
+Нужна CUDA. Проверено на Linux и Windows.
 
-## Usage
+## Использование
 
 ```python
 import torch
@@ -70,7 +71,7 @@ x = torch.randn(in_features, device="cuda")
 y = gemv_int4_v4(x, packed, scales, group=group, rows=4)   # (1, 1, out_features)
 ```
 
-For decode loops, hoist the per-token preparation out of the hot path:
+Для цикла генерации подготовку выносят из горячего пути:
 
 ```python
 from int4_gemv import prepare, gemv_prepared
@@ -79,31 +80,30 @@ xp, w32, sc32, in_f = prepare(x, packed, scales, group)
 y = gemv_prepared(xp, w32, sc32, in_f, group=group, rows=4)
 ```
 
-## Benchmark
+## Замер
 
 ```
 python bench.py
 python bench.py --out 9216 --in 2560 --group 64 --rows 4
 ```
 
-The benchmark checks the kernel against a reference dequantization, then times
-both eager calls and CUDA-graph replays (graph replay is what a decode loop
-actually does).
+Бенчмарк сверяет ядро с эталонной распаковкой, затем измеряет обычный вызов и
+повтор CUDA-графа (именно так работает цикл генерации).
 
-Hand-picked `rows` values matter: 1–8 are all within noise, 32 and above fall
-off a cliff. See `results.md`.
+Параметр `rows` важен: значения 1-8 дают одинаковый результат, а от 32 и выше
+производительность падает в десятки раз. Смотрите `results.md`.
 
-## Limitations
+## Ограничения
 
-- GEMV only: a single token per call. For prefill (many tokens) dequantize once
-  and use a normal matmul.
-- Nibble layout is fixed: two signed values per byte, `value + 8`, low nibble
-  first.
-- Group size is a compile-time constant per shape; 64 works well for 2560-wide
-  hidden states.
-- Tested on Ampere and Ada. On Hopper, native FP4 tensor cores will beat this.
+- Только GEMV: один токен за вызов. Для префилла (много токенов) распакуйте
+  веса один раз и используйте обычное умножение матриц.
+- Раскладка битов фиксирована: два знаковых значения в байте со смещением
+  `+8`, младший полубайт первый.
+- Размер группы фиксируется при компиляции под форму; 64 хорошо работает для
+  скрытого размера 2560.
+- Проверено на Ampere и Ada. На Hopper родные FP4-тензорные ядра будут
+  быстрее.
 
-## License
+## Лицензия
 
-MIT. See `LICENSE`.
-
+MIT. Смотрите `LICENSE`.

@@ -1,143 +1,142 @@
-# Fitting a 4B model into 6 GB of VRAM
+# Как 4B-модель влезла в 6 ГБ видеопамяти
 
-Notes from building a local assistant on a gaming laptop, without cloud APIs
-and without swapping the model for a smaller one.
+Заметки о сборке локального ассистента на игровом ноутбуке - без облачных API и
+без перехода на модель поменьше.
 
-## The constraint
+## Ограничение
 
-The machine is an RTX 3060 Laptop with 6 GB of VRAM. The desktop compositor
-takes about 1 GB before anything starts, so the real budget is closer to 5 GB.
-The model is a 4B hybrid-attention LLM in bf16: roughly 8.7 GB. It does not fit.
+Машина - RTX 3060 Laptop с 6 ГБ видеопамяти. Рабочий стол забирает около 1 ГБ
+ещё до запуска, так что реальный бюджет ближе к 5 ГБ. Модель - 4B с гибридным
+вниманием в bf16, примерно 8,7 ГБ. Она не влезает.
 
-The usual advice is to use a smaller model. That is a different product. We
-wanted the larger one, so the work was about the budget, not the model.
+Обычный совет в такой ситуации - взять модель поменьше. Но это уже другой
+продукт. Хотелось именно эту, поэтому работа шла про бюджет, а не про модель.
 
-## Decoding is a bandwidth problem
+## Генерация упирается в память
 
-At batch size 1, generating one token reads every weight in the model exactly
-once. There is no reuse, no batching trick, no compute to hide behind. The
-question is not "how fast can the GPU multiply", it is "how many bytes must
-cross the memory bus per token".
+При размере батча 1 каждый сгенерированный токен читает все веса модели ровно
+один раз. Никакого переиспользования, никаких трюков с батчингом, никакой
+арифметики, за которой можно спрятать задержку. Вопрос не в том, «как быстро
+карта умножает», а в том, «сколько байт должно пересечь шину памяти за токен».
 
-That reframing is what made the rest possible.
+Именно эта смена рамки сделала возможным всё остальное.
 
-| Format | 4B model size | Bytes per token |
+| Формат | Размер модели 4B | Байт на токен |
 |---|---|---|
-bf16 | ~8.7 GB | 8.7 GB |
-int8 | ~4.4 GB | 4.4 GB |
-int4 + group scales | ~2.7 GB | 2.7 GB |
+bf16 | ~8,7 ГБ | 8,7 ГБ |
+int8 | ~4,4 ГБ | 4,4 ГБ |
+int4 + масштабы по группам | ~2,7 ГБ | 2,7 ГБ |
 
-At 2.7 GB per token, 25 tokens/s means 67 GB/s sustained — a fifth of what the
-card can do. There is headroom, but it is spent on norms, attention, the output
-head and kernel launch overhead.
+При 2,7 ГБ на токен скорость 25 токенов/с означает 67 ГБ/с - пятую часть
+возможностей карты. Запас есть, но его съедают нормы, внимание, выходной слой
+и накладные расходы на запуск ядер.
 
-## Four things that worked
+## Четыре приёма, которые сработали
 
-### 1. 4-bit weights with per-group scales
+### 1. Веса в 4 бита с масштабами по группам
 
-Post-training quantization with calibration. Each group of 64 input features
-shares one scale; weights are signed 4-bit values, two per byte. The scale
-table is negligible (a few hundred kilobytes per layer) and the weights shrink
-by 3.75×. Calibration matters: naive rounding at this bit width visibly damages
-the model, calibrated quantization does not.
+Квантование после обучения, с калибровкой. Каждая группа из 64 входных
+признаков делит один масштаб; веса - знаковые 4-битные значения, по два в
+байте. Таблица масштабов незаметна (несколько сотен килобайт на слой), а веса
+сжимаются в 3,75 раза. Калибровка важна: грубое округление на такой разрядности
+заметно портит модель, калиброванное - нет.
 
-### 2. A fused dequantize-and-multiply kernel
+### 2. Ядро, совмещающее распаковку и умножение
 
-The obvious implementation dequantizes a layer to FP32 and then calls a normal
-matmul. That doubles the memory traffic and allocates 94 MB per layer.
+Очевидная реализация распаковывает слой в fp32 и вызывает обычное умножение
+матриц. Это удваивает трафик и выделяет 94 МБ на слой.
 
-The kernel instead reads packed bytes, unpacks nibbles in registers, multiplies,
-and accumulates — the FP32 weight never exists in memory. This is not novel in
-itself; the part that took the longest was memory access. A 4-bit matrix stores
-one nibble every four bits, so a straightforward kernel walks the input with a
-stride of eight and the memory system cannot coalesce the reads. Pre-shuffling
-the input vector once per token, so that each nibble lane becomes a contiguous
-run, was worth about a 2× difference on this card.
+Ядро вместо этого читает упакованные байты, разбирает полубайты в регистрах,
+умножает и накапливает - весов в fp32 в памяти не существует. Само по себе это
+не ново; дольше всего заняла работа с доступом к памяти. В 4-битной матрице
+один полубайт идёт через каждые четыре бита, поэтому прямолинейное ядро ходит
+по входу с шагом 8, и подсистема памяти не может склеить обращения. Заранее
+переставленный вектор входа - так, чтобы каждая дорожка полубайтов читалась
+непрерывно - дал на этой карте разницу примерно в два раза.
 
-Measured on a 9216×2560 matrix, single token: 128.8 µs for the int4 path
-against 292.6 µs for fp16 weights — 2.27× faster in wall-clock time, even
-though the kernel itself reaches only about a third of the card's peak
-bandwidth. Fewer bytes beat better bytes.
+Замер на матрице 9216×2560, один токен: 128,8 мкс для 4-битного пути против
+292,6 мкс для весов в fp16 - в 2,27 раза быстрее по времени, хотя само ядро
+достигает лишь трети пиковой пропускной способности карты. Меньше байт
+оказывается важнее, чем «лучше байт».
 
-### 3. CUDA graphs for the decode loop
+### 3. CUDA-графы для цикла генерации
 
-Each token runs a few hundred small kernels. Launch overhead on Windows is
-tens of microseconds per kernel, which at 25 tokens/s adds up to a serious
-fraction of the token budget. Capturing the whole decode step as a graph and
-replaying it removes that overhead almost entirely.
+На каждый токен приходится несколько сотен маленьких ядер. Накладные расходы
+на запуск в Windows - десятки микросекунд на ядро, что при 25 токенах/с
+съедает заметную долю бюджета. Запись всего шага генерации в граф и его
+повтор убирают эти расходы почти полностью.
 
-The cost is rigidity: shapes must be static, and any change to the graph means
-re-capturing. For a chat loop with fixed context that is fine.
+Цена - жёсткость: формы должны быть статическими, любое изменение требует
+перезаписи графа. Для цикла чата с фиксированным контекстом это нормально.
 
-### 4. A ring-buffer KV window
+### 4. KV-кэш как кольцевой буфер
 
-The KV cache is the other consumer that grows with conversation. Instead of
-letting it grow, the cache is a ring buffer of fixed size (512 tokens by
-default) and the attention mask is a static table indexed by absolute position.
-Older tokens fall out of the window; the mask table is precomputed up to the
-maximum context length, so no per-token mask construction is needed.
+Второй потребитель памяти - KV-кэш, который растёт вместе с разговором. Вместо
+роста кэш становится кольцевым буфером фиксированного размера (по умолчанию
+512 токенов), а маска внимания - статической таблицей по абсолютной позиции.
+Старые токены выпадают из окна; таблица масок посчитана заранее до
+максимального контекста, поэтому на каждом токене её не нужно собирать.
 
-Quality cost: the model cannot recall details older than the window. That is
-what the memory system is for — it surfaces relevant facts into the prompt
-instead of relying on raw context.
+Цена по качеству: модель не помнит детали старше окна. Именно для этого нужна
+система памяти - она подаёт нужные факты в промпт вместо того, чтобы надеяться
+на сырой контекст.
 
-### 5. Prompt blocks
+### 5. Блоки промпта
 
-The last piece is not about the kernel. Re-sending the full system prompt,
-memory block and history every turn made the prefill dominate latency —
-7 to 39 seconds in early measurements, because prefill is compute-bound and
-this model is slow at it.
+Последняя деталь - не про ядро. Повторная отправка полного системного
+промпта, блока памяти и истории на каждом ходу делала префилл главным
+слагаемым задержки - от 7 до 39 секунд в первых замерах, потому что префилл
+считается на вычислениях, а модель в этом медленная.
 
-Instead the conversation is split into blocks of N turns. The system prompt and
-memory are prefilled once at the start of a block; subsequent turns only append
-the new user message and the assistant prefix. Prefill dropped to 0.5–1.5 s per
-turn, which is the difference between "usable" and "unusable".
+Вместо этого разговор делится на блоки по N ходов. Системный промпт и память
+считаются один раз в начале блока; дальше добавляется только новая реплика
+пользователя и префикс ответа. Префилл упал до 0,5-1,5 с на ход - это разница
+между «пользуешься» и «не пользуешься».
 
-## Results
+## Результаты
 
-On the 6 GB laptop, with the 4-bit model and the techniques above:
+На 6-гигабайтном ноутбуке с 4-битной моделью и приёмами выше:
 
-| Metric | Value |
+| Показатель | Значение |
 |---|---|
-Model size in VRAM | 2.7 GB |
-Decode speed | 20–25 tokens/s |
-Time per reply | 0.5–1.5 s |
-Prompt prefill per turn | 0.2–0.5 s |
+Размер модели в видеопамяти | 2,7 ГБ |
+Скорость генерации | 20-25 токенов/с |
+Время на ответ | 0,5-1,5 с |
+Префилл на ход | 0,2-0,5 с |
 
-Adding a voice model (XTTS, 1.9 GB) fits alongside it; the total stays under
-5 GB, which is why the project can run with the desktop open.
+Модель голоса (XTTS, 1,9 ГБ) помещается рядом; суммарно всё остаётся в пределах
+5 ГБ - поэтому проект и работает при открытом рабочем столе.
 
-## What did not work
+## Что не сработало
 
-- **2-bit weights.** The size was great (about 1 GB), the model was not.
-  At 2 bits a 4B model loses too much instruction-following to be worth it.
-  The quality cliff is steep and it is not the kind of degradation you can
-  prompt your way out of.
-- **fp16 for the voice model.** Half precision halves its memory, but the
-  library used for synthesis mixes dtypes at several layer boundaries (audio
-  encoders, convolutions, normalization) and fixing all of them safely is more
-  invasive than the saving is worth.
-- **Offloading layers to CPU.** It works, and it frees VRAM, but one core ends
-  up saturated during generation and the token rate drops 2–3×. The laptop
-  becomes unpleasant to use, which defeats the point.
-- **Speculative decoding.** It speeds up generation but adds a draft model,
-  which costs memory — the opposite of what was needed.
+- **Веса в 2 бита.** Размер отличный (около 1 ГБ), модель - нет. На 2 битах 4B
+  теряет слишком много способности следовать инструкциям, чтобы это было
+  оправдано. Обрыв качества резкий, и его не вытянуть промптом.
+- **fp16 для модели голоса.** Половина точности вдвое сокращает память, но
+  библиотека синтеза смешивает типы на нескольких границах слоёв (энкодеры
+  звука, свёртки, нормы), и чинить все места безопасно - дороже, чем выигрыш.
+- **Выгрузка слоёв на процессор.** Работает и освобождает память, но одно ядро
+  оказывается занято во время генерации, а скорость падает в 2-3 раза. Ноутбуком
+  становится неприятно пользоваться, и смысл теряется.
+- **Спекулятивное декодирование.** Ускоряет генерацию, но добавляет черновую
+  модель, то есть требует памяти - прямо противоположное тому, что нужно.
 
-## Lessons
+## Выводы
 
-1. Measure the budget before optimizing. The first surprise was that the model
-   was not the only thing in VRAM: the output head and the embedding table
-   were a quarter of it, and the voice model was half the total.
-2. Shrinking the vocabulary was the single cheapest win. A 248k-token
-   multilingual vocabulary costs 0.64 GB in the output head alone; most of it
-   is scripts the assistant never uses.
-3. Per-byte efficiency is not the metric. A kernel that reads fewer bytes at
-   lower bandwidth beats a fast kernel reading more bytes.
-4. The latency budget belongs to prefill, not decode, until you fix the prompt
-   handling. This is easy to miss because everyone benchmarks tokens/s.
+1. Сначала измерьте бюджет. Первый сюрприз: модель в видеопамяти не одна.
+   Выходной слой и таблица эмбеддингов занимали четверть, а модель голоса -
+   половину всего.
+2. Самая дешёвая победа - уменьшить словарь. Словарь на 248 тысяч токенов стоит
+   0,64 ГБ только в выходном слое; большая его часть - письменности, которыми
+   ассистент не пользуется.
+3. Эффективность на байт - не главная метрика. Ядро, читающее меньше байт с
+   меньшей пропускной способностью, выигрывает у быстрого ядра, читающего
+   больше.
+4. Бюджет задержки принадлежит префиллу, а не генерации, пока не разобраться с
+   промптом. Это легко упустить, потому что все меряют токены в секунду.
 
-## Repository
+## Репозиторий
 
-The kernel from section 2 is published in this repository under MIT: fused
-int4 dequantization plus GEMV, with a benchmark that reproduces the numbers
-above on any CUDA card.
+Ядро из второго раздела опубликовано в этом репозитории под MIT: совмещённая
+распаковка int4 и GEMV, с бенчмарком, который воспроизводит цифры выше на любой
+карте с CUDA.

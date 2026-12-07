@@ -1,25 +1,25 @@
-"""Fused int4 dequantization + GEMV for memory-bound LLM inference.
+﻿"""4-битный GEMV для генерации токенов: распаковка и умножение за один проход.
 
-Weight layout expected here:
+Раскладка весов, которую ждёт ядро:
 
-* ``packed`` — ``uint8`` tensor of shape ``(out_features, in_features // 2)``.
-  Two signed 4-bit values per byte, stored as ``value + 8`` so the whole
-  run of nibbles is a single unsigned byte.
-* ``scales`` — ``float16`` tensor of shape ``(out_features, in_features / group)``.
-  One scale per group of ``group`` input features.
+* ``packed`` - тензор ``uint8`` формы ``(out_features, in_features // 2)``.
+  Два знаковых 4-битных значения в байте, записаны как ``значение + 8``,
+  поэтому весь поток полубайтов - это один беззнаковый байт.
+* ``scales`` - тензор ``float16`` формы ``(out_features, in_features / group)``.
+  Один масштаб на группу из ``group`` входных признаков.
 
-The trick that makes this fast is the input permutation. A naive kernel walks
-the input with a stride of 8 (one nibble every 8 bits), and the memory system
-cannot coalesce those reads. Instead we pre-shuffle the input vector once per
-token into ``(8, groups, group / 8)``, after which every nibble lane is read as
-one contiguous run.
+Секрет скорости - перестановка входа. Прямолинейное ядро идёт по входу с шагом
+8 (один полубайт через каждые 8 бит), и подсистема памяти не может склеить
+такие чтения. Мы заранее один раз на токен переставляем вектор в
+``(8, groups, group / 8)``, после чего каждая дорожка полубайтов читается
+непрерывным куском.
 
-Usage::
+Использование::
 
     from int4_gemv import gemv_int4_v4
-    y = gemv_int4_v4(x, packed, scales, group=64, rows=2)
+    y = gemv_int4_v4(x, packed, scales, group=64, rows=4)
 
-``x`` is ``(in_features,)`` or ``(1, in_features)``, ``y`` is ``(1, 1, out_features)``.
+``x`` - ``(in_features,)`` или ``(1, in_features)``, ``y`` - ``(1, 1, out_features)``.
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def _gemv_int4_v4(
 
 
 def permute_x(x: torch.Tensor, group: int = 64) -> torch.Tensor:
-    """Shuffle the input so that every nibble lane is contiguous in memory."""
+    """Переставляет вход так, чтобы каждая дорожка полубайтов шла подряд."""
     in_f = x.numel()
     groups = in_f // group
     words = group // 8
@@ -88,15 +88,15 @@ def permute_x(x: torch.Tensor, group: int = 64) -> torch.Tensor:
 
 def prepare(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor,
             group: int = 64):
-    """Everything that does not depend on the row loop: shuffle and cast once."""
+    """Всё, что не зависит от строк: перестановка входа и приведение масштабов."""
     in_f = packed.shape[1] * 2
     return permute_x(x, group), packed.contiguous().view(torch.uint32), \
         scales.to(torch.float32).contiguous(), in_f
 
 
 def gemv_prepared(xp: torch.Tensor, w32: torch.Tensor, sc: torch.Tensor,
-                  in_f: int, group: int = 64, rows: int = 2) -> torch.Tensor:
-    """Kernel call only. Use this inside a CUDA graph or a decode loop."""
+                  in_f: int, group: int = 64, rows: int = 4) -> torch.Tensor:
+    """Только вызов ядра. Используйте внутри CUDA-графа или цикла генерации."""
     out_f = w32.shape[0]
     groups = in_f // group
     block_g = 1
@@ -111,16 +111,16 @@ def gemv_prepared(xp: torch.Tensor, w32: torch.Tensor, sc: torch.Tensor,
 
 
 def gemv_int4_v4(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor,
-                 group: int = 64, rows: int = 2) -> torch.Tensor:
-    """Convenience wrapper: prepare + kernel for a single token."""
+                 group: int = 64, rows: int = 4) -> torch.Tensor:
+    """Удобная обёртка: подготовка плюс ядро для одного токена."""
     if x.numel() != packed.shape[1] * 2:
-        raise ValueError(f"expected {packed.shape[1] * 2} inputs, got {x.numel()}")
+        raise ValueError(f"ожидалось {packed.shape[1] * 2} входов, получено {x.numel()}")
     xp, w32, sc, in_f = prepare(x, packed, scales, group)
     return gemv_prepared(xp, w32, sc, in_f, group=group, rows=rows)
 
 
 def dequantize(packed: torch.Tensor, scales: torch.Tensor, group: int = 64) -> torch.Tensor:
-    """Reference dequantization, used by the tests and the benchmark baseline."""
+    """Эталонная распаковка: для тестов и базовой линии в бенчмарке."""
     out_f, half = packed.shape
     in_f = half * 2
     groups = in_f // group
@@ -128,6 +128,7 @@ def dequantize(packed: torch.Tensor, scales: torch.Tensor, group: int = 64) -> t
     low = (b & 0x0F).to(torch.float32) - 8.0
     high = (b >> 4).to(torch.float32) - 8.0
     interleaved = torch.stack([low, high], dim=-1).reshape(out_f, in_f)
-    # nibble order inside a byte: first value in the low half
+    # порядок полубайтов в байте: первое значение в младшей половине
     deq = interleaved.view(out_f, groups, group)
     return (deq * scales.to(torch.float32).unsqueeze(-1)).reshape(out_f, in_f)
+

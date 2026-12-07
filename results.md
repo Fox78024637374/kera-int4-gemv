@@ -1,56 +1,56 @@
-# Measurements
+# Замеры
 
-Hardware: RTX 3060 Laptop GPU, 6 GB VRAM (desktop compositor holds ~0.9 GB),
+Железо: RTX 3060 Laptop, 6 ГБ видеопамяти (рабочий стол занимает ~0,9 ГБ),
 CUDA 12.4, PyTorch 2.6.0+cu124, Triton 3.9.0, Windows 11.
 
-Method: 20 warmup calls, 200 timed iterations, CUDA events, median of runs.
-`graph` rows replay a captured CUDA graph, which removes per-call launch
-overhead — that is what a decode loop does in practice.
+Методика: 20 прогревочных вызовов, 200 замеряемых итераций, события CUDA,
+медиана по нескольким прогонам. Строки «граф» - это повтор записанного
+CUDA-графа, то есть без накладных расходов на запуск; именно так работает
+цикл генерации.
 
-## Rows sweep
+## Перебор `rows`
 
-Matrix 9216×2560, group 64, graph replay.
+Матрица 9216×2560, группа 64, повтор графа.
 
-| `rows` | Latency | Effective bandwidth |
+| `rows` | Время | Эффективная скорость |
 |---|---|---|
-1 | 129.1 µs | 102.8 GB/s |
-2 | 166.9 µs | 79.5 GB/s |
-4 | 128.0 µs | 103.7 GB/s |
-8 | 141.5 µs | 93.8 GB/s |
-16 | 140.8 µs | 94.3 GB/s |
-32 | 2252.8 µs | 5.9 GB/s |
-64 | 3059.0 µs | 4.3 GB/s |
+1 | 129,1 мкс | 102,8 ГБ/с |
+2 | 166,9 мкс | 79,5 ГБ/с |
+4 | 128,0 мкс | 103,7 ГБ/с |
+8 | 141,5 мкс | 93,8 ГБ/с |
+16 | 140,8 мкс | 94,3 ГБ/с |
+32 | 2252,8 мкс | 5,9 ГБ/с |
+64 | 3059,0 мкс | 4,3 ГБ/с |
 
-Each program handles `rows` output features. Beyond 16 the per-block work
-explodes and occupancy collapses — hence the cliff.
+Каждая программа обрабатывает `rows` выходных нейронов. После 16 объём работы
+на блок становится слишком большим, занятость карты падает - отсюда обрыв.
 
-## int4 vs fp16 weights
+## int4 против fp16
 
-| Path | Latency | Bytes read |
+| Путь | Время | Читает байт |
 |---|---|---|
-fused int4 GEMV (`rows=4`) | 128.8 µs | 13.27 MB |
-fp16 (`torch` matmul) | 292.6 µs | 47.19 MB |
+int4 ядро (`rows=4`) | 128,8 мкс | 13,27 МБ |
+fp16 (`torch` matmul) | 292,6 мкс | 47,19 МБ |
 
-Kernel reads a third of the card's peak bandwidth, but the byte advantage
-dominates: 2.27× faster in wall-clock time.
+Ядро читает треть пиковой пропускной способности карты, но преимущество в
+байтах решает: 2,27× по времени.
 
-## Correctness
+## Точность
 
-`bench.py` compares against a reference dequantization. Maximum absolute error
-is `0.0000` and relative error is ~2.5e-7, i.e. float32 accumulation error.
+`bench.py` сравнивает с эталонной распаковкой. Максимальная абсолютная ошибка
+`0,0000`, относительная ~2,5e-7 - это погрешность накопления во float32.
 
-## End-to-end
+## Сквозной результат
 
-A 4B model quantized to 4 bits occupies 2.7 GB. Streaming it per token at
-20–25 tokens/s means roughly 60–70 GB/s sustained through the whole stack
-(attention, MLP, head), about a fifth of the card's peak. The gap comes from
-everything that is not the kernel: norms, activations, attention, and the
-output head.
+Модель на 4B в 4 битах занимает 2,7 ГБ. Гнать её по токену на 20-25 токенов/с
+означает примерно 60-70 ГБ/с через весь стек (внимание, MLP, голова), то есть
+около пятой части пиковой пропускной способности. Разницу съедает всё, что не
+является ядром: нормы, активации, внимание и выходной слой.
 
-## Notes on why the fp16 baseline is "faster per byte"
+## Почему fp16 «быстрее на байт»
 
-cuBLAS is extremely well tuned for fp16 GEMV, and the fp16 matrix fits in a
-different cache/occupancy regime than the Triton kernel. Do not read the GB/s
-column as "our kernel is inefficient" — read it as "the byte count is what
-matters". At 6 GB of VRAM, fitting the model at all is worth more than
-squeezing the last 10% of bandwidth.
+cuBLAS очень хорошо настроен под fp16 GEMV, и матрица в fp16 попадает в
+другой режим кэша и занятости, чем ядро на Triton. Не читайте столбец ГБ/с как
+«наше ядро неэффективно» - читайте его как «важно количество байт». При 6 ГБ
+видеопамяти сама возможность влезть в карту стоит дороже, чем последние 10 %
+пропускной способности.

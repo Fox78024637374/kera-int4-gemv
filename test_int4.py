@@ -1,11 +1,11 @@
-"""Correctness checks for the fused int4 GEMV kernel.
+"""Проверка точности 4-битного GEMV.
 
-Run::
+Запуск::
 
     python test_int4.py
 
-The kernel is compared against a straightforward dequantize-then-multiply
-reference. Tolerance is float32 accumulation error, not exact equality.
+Ядро сравнивается с прямолинейным эталоном: распаковать веса и умножить.
+Допуск - погрешность накопления во float32, а не точное совпадение.
 """
 
 from __future__ import annotations
@@ -29,12 +29,12 @@ def check(out_f: int, in_f: int, group: int, rows: int) -> None:
     ref = dequantize(packed, scales, group) @ x
     err = (y - ref).abs().max().item()
     rel = err / ref.abs().max().item()
-    assert rel < 1e-4, f"mismatch for {out_f}x{in_f}: relative {rel:.2e}"
-    print(f"ok {out_f}x{in_f} group {group} rows {rows}: relative error {rel:.2e}")
+    assert rel < 1e-4, f"расхождение для {out_f}x{in_f}: относительная {rel:.2e}"
+    print(f"ок {out_f}x{in_f} группа {group} rows {rows}: относительная ошибка {rel:.2e}")
 
 
 def main() -> int:
-    assert torch.cuda.is_available(), "CUDA is required"
+    assert torch.cuda.is_available(), "нужна CUDA"
     for out_f, in_f, group, rows in [
         (9216, 2560, 64, 4),
         (9216, 2560, 64, 1),
@@ -44,7 +44,7 @@ def main() -> int:
         (640, 640, 128, 4),
     ]:
         check(out_f, in_f, group, rows)
-    print("all checks passed")
+    print("все проверки пройдены")
     return 0
 
 
